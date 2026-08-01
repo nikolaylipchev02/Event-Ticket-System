@@ -11,9 +11,14 @@ namespace BookingService.Infrastructure;
 
 public class BookingRepository : IBookingRepository {
     readonly BookingServiceDbContext _bookingServiceDbContext;
+    readonly ILogger<BookingRepository> _logger;
 
-    public BookingRepository(BookingServiceDbContext bookingServiceDbContext) {
+    public BookingRepository(
+            BookingServiceDbContext bookingServiceDbContext,
+            ILogger<BookingRepository> logger
+    ) {
         _bookingServiceDbContext = bookingServiceDbContext;
+        _logger = logger;
     }
 
     public async Task<List<Booking>> GetBookings(Guid userId, CancellationToken cancellationToken) {
@@ -36,50 +41,78 @@ public class BookingRepository : IBookingRepository {
         await using IDbContextTransaction transaction =
                 await _bookingServiceDbContext.Database.BeginTransactionAsync(cancellationToken);
 
+        TicketInventory? ticketInventory;
+
         try {
-            TicketInventory? ticketInventory = await _bookingServiceDbContext.TicketsInventory
+            ticketInventory = await _bookingServiceDbContext.TicketsInventory
                     .FromSql($"""SELECT * FROM "tickets_inventory" WHERE "EventId" = {booking.EventId} FOR UPDATE""")
                     .SingleOrDefaultAsync(cancellationToken);
-
-            if (ticketInventory is null) {
-                throw new KeyNotFoundException("Event inventory not found");
-            }
-
-            if (ticketInventory.RemainingTickets <= 0) {
-                throw new InvalidOperationException("No tickets available");
-            }
-
-            ticketInventory.RemainingTickets--;
-
-            _bookingServiceDbContext.Bookings.Add(booking);
-
-            _bookingServiceDbContext.BookingIdempotencyRecords.Add(new BookingIdempotencyRecord {
-                    Id = Guid.NewGuid(),
-                    UserId = userId,
-                    IdempotencyKey = idempotencyKey,
-                    EventId = booking.EventId,
-                    BookingId = booking.Id,
-                    CreatedAt = DateTime.UtcNow
-            });
-
-            BookingCreatedIntegrationEvent integrationEvent = new(
-                    Guid.NewGuid(),
-                    booking.Id,
+        } catch (Exception e) {
+            _logger.LogError(
+                    e,
+                    "Failed to load ticket inventory for booking. UserId={UserId} EventId={EventId}",
                     userId,
-                    booking.EventId,
-                    DateTime.UtcNow
+                    booking.EventId
             );
 
-            _bookingServiceDbContext.OutboxMessages.Add(new OutboxMessage {
-                    Id = integrationEvent.MessageId,
-                    Topic = KafkaTopics.BookingCreated,
-                    MessageType = nameof(BookingCreatedIntegrationEvent),
-                    Payload = JsonSerializer.Serialize(integrationEvent, SharedJsonOptions.Web),
-                    MessageKey = booking.Id.ToString(),
-                    OccurredAt = integrationEvent.OccurredAt,
-                    RetryCount = 0
-            });
+            await transaction.RollbackAsync(cancellationToken);
+            throw;
+        }
 
+        if (ticketInventory is null) {
+            _logger.LogError(
+                    "Booking failed because ticket inventory was missing. UserId={UserId} EventId={EventId}",
+                    userId,
+                    booking.EventId
+            );
+
+            await transaction.RollbackAsync(cancellationToken);
+            throw new KeyNotFoundException("Event inventory not found");
+        }
+
+        if (ticketInventory.RemainingTickets <= 0) {
+            _logger.LogWarning(
+                    "Booking rejected because the event is sold out. UserId={UserId} EventId={EventId}",
+                    userId,
+                    booking.EventId
+            );
+
+            await transaction.RollbackAsync(cancellationToken);
+            throw new InvalidOperationException("No tickets available");
+        }
+
+        ticketInventory.RemainingTickets--;
+
+        _bookingServiceDbContext.Bookings.Add(booking);
+
+        _bookingServiceDbContext.BookingIdempotencyRecords.Add(new BookingIdempotencyRecord {
+                Id = Guid.NewGuid(),
+                UserId = userId,
+                IdempotencyKey = idempotencyKey,
+                EventId = booking.EventId,
+                BookingId = booking.Id,
+                CreatedAt = DateTime.UtcNow
+        });
+
+        BookingCreatedIntegrationEvent integrationEvent = new(
+                Guid.NewGuid(),
+                booking.Id,
+                userId,
+                booking.EventId,
+                DateTime.UtcNow
+        );
+
+        _bookingServiceDbContext.OutboxMessages.Add(new OutboxMessage {
+                Id = integrationEvent.MessageId,
+                Topic = KafkaTopics.BookingCreated,
+                MessageType = nameof(BookingCreatedIntegrationEvent),
+                Payload = JsonSerializer.Serialize(integrationEvent, SharedJsonOptions.Web),
+                MessageKey = booking.Id.ToString(),
+                OccurredAt = integrationEvent.OccurredAt,
+                RetryCount = 0
+        });
+
+        try {
             await _bookingServiceDbContext.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
 
