@@ -1,9 +1,12 @@
+using BookingService.Infrastructure.Diagnostics.HealthChecks;
 using Confluent.Kafka;
 using System.Text;
 using BookingService.Application;
 using BookingService.Infrastructure;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.IdentityModel.Tokens;
 using UserService.Application.Authentication;
 
@@ -17,6 +20,7 @@ AddAuthentication();
 AddHttpClients();
 AddPersistence();
 AddDependencies();
+AddHealthChecks();
 AddHostedServices();
 
 builder.Services.AddOpenApi();
@@ -28,6 +32,14 @@ app.UseAuthentication();
 app.UseAuthorization();
 
 app.MapControllers();
+
+app.MapHealthChecks("/health/live", new HealthCheckOptions {
+        Predicate = _ => false
+});
+
+app.MapHealthChecks("/health/ready", new HealthCheckOptions {
+        Predicate = healthCheck => healthCheck.Tags.Contains("ready")
+});
 
 if (app.Environment.IsDevelopment()) {
     app.MapOpenApi();
@@ -104,6 +116,24 @@ void AddPersistence() {
 void AddDependencies() {
     builder.Services.AddScoped<IBookingService, BookingService.Application.BookingService>();
     builder.Services.AddScoped<IBookingRepository, BookingRepository>();
+}
+
+void AddHealthChecks() {
+    builder.Services.AddHealthChecks()
+            .AddCheck<BookingServiceDatabaseHealthCheck>(
+                    "booking-service-db",
+                    HealthStatus.Unhealthy,
+                    ["ready"])
+            .AddCheck<BookingServiceMessagingHealthCheck>(
+                    "booking-service-messaging",
+                    HealthStatus.Unhealthy,
+                    ["ready"]
+            )
+            .AddCheck<BookingServiceEventApiHealthCheck>(
+                    "booking-service-event-api",
+                    HealthStatus.Unhealthy,
+                    ["ready"]
+            );
 }
 
 void AddHostedServices() {
