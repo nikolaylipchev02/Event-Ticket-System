@@ -3,15 +3,21 @@ using Confluent.Kafka;
 using System.Text;
 using BookingService.Application;
 using BookingService.Infrastructure;
+using BookingService.Infrastructure.Diagnostics;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.IdentityModel.Tokens;
 using UserService.Application.Authentication;
+using OpenTelemetry.Exporter;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Resources;
 
 const string BOOKING_SERVICE_DB_CONNECTION_STRING = "BookingServiceDbConnection";
 const int JWT_CLOCK_SKEW_IN_MINUTES = 1;
+
+const int EXPORT_METRICS_INTERVAL_IN_MS = 1000;
 
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 
@@ -22,6 +28,7 @@ AddPersistence();
 AddDependencies();
 AddHealthChecks();
 AddHostedServices();
+AddMetrics();
 
 builder.Services.AddOpenApi();
 builder.Services.AddControllers();
@@ -138,4 +145,21 @@ void AddHealthChecks() {
 
 void AddHostedServices() {
     builder.Services.AddHostedService<BookingIntegrationEventConsumerService>();
+}
+
+void AddMetrics() {
+    builder.Services.AddOpenTelemetry()
+            .ConfigureResource(resource => resource.AddService("BookingService"))
+            .WithMetrics(metrics => {
+                metrics.AddMeter(BookingServiceMetrics.METER_NAME);
+                metrics.AddAspNetCoreInstrumentation();
+                metrics.AddOtlpExporter((exporterOptions, metricReaderOptions) => {
+                    exporterOptions.Endpoint = new Uri(
+                            builder.Configuration["Otlp:MetricsEndpoint"]
+                            ?? "http://localhost:9090/api/v1/otlp/v1/metrics");
+                    exporterOptions.Protocol = OtlpExportProtocol.HttpProtobuf;
+                    metricReaderOptions.PeriodicExportingMetricReaderOptions.ExportIntervalMilliseconds =
+                            EXPORT_METRICS_INTERVAL_IN_MS;
+                });
+            });
 }
