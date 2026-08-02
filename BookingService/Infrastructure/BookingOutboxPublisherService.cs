@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using BookingService.Domain.Entities;
+using BookingService.Infrastructure.Diagnostics;
 using Confluent.Kafka;
 using Microsoft.EntityFrameworkCore;
 
@@ -40,6 +42,8 @@ public class BookingOutboxPublisherService : BackgroundService {
                 }
 
                 foreach (OutboxMessage message in messages) {
+                    Stopwatch stopwatch = Stopwatch.StartNew();
+
                     try {
                         await _producer.ProduceAsync(
                                 message.Topic,
@@ -52,6 +56,8 @@ public class BookingOutboxPublisherService : BackgroundService {
 
                         message.PublishedAt = DateTime.UtcNow;
                         message.LastError = null;
+
+                        BookingServiceMetrics.RecordOutboxPublish("success", stopwatch.Elapsed);
                     } catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) {
                         return;
                     } catch (Exception e) {
@@ -64,6 +70,10 @@ public class BookingOutboxPublisherService : BackgroundService {
                                 message.Id,
                                 message.Topic
                         );
+
+                        BookingServiceMetrics.RecordOutboxPublish("failed", stopwatch.Elapsed);
+                    } finally {
+                        stopwatch.Stop();
                     }
                 }
 

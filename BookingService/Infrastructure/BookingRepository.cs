@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using MessagingContracts;
 using System.Text.Json;
 using BookingService.Application;
 using BookingService.Domain.Entities;
+using BookingService.Infrastructure.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
@@ -56,6 +58,7 @@ public class BookingRepository : IBookingRepository {
             );
 
             await transaction.RollbackAsync(cancellationToken);
+            BookingServiceMetrics.RecordBookingRejections("book", "ticket_inventory_failed_to_load");
             throw;
         }
 
@@ -67,6 +70,7 @@ public class BookingRepository : IBookingRepository {
             );
 
             await transaction.RollbackAsync(cancellationToken);
+            BookingServiceMetrics.RecordBookingRejections("book", "ticket_inventory_missing");
             throw new KeyNotFoundException("Event inventory not found");
         }
 
@@ -78,6 +82,7 @@ public class BookingRepository : IBookingRepository {
             );
 
             await transaction.RollbackAsync(cancellationToken);
+            BookingServiceMetrics.RecordBookingRejections("book", "no_remaining_tickets");
             throw new InvalidOperationException("No tickets available");
         }
 
@@ -112,9 +117,13 @@ public class BookingRepository : IBookingRepository {
                 RetryCount = 0
         });
 
+        Stopwatch stopwatch = Stopwatch.StartNew();
+
         try {
             await _bookingServiceDbContext.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
+
+            BookingServiceMetrics.RecordBookingChange("book", stopwatch.Elapsed);
 
             return booking.Id;
         } catch (DbUpdateException e) when (IsUniqueViolation(e)) {
@@ -127,9 +136,25 @@ public class BookingRepository : IBookingRepository {
                 throw;
             }
 
-            return existingBookingRecord.EventId != booking.EventId
-                    ? throw new InvalidOperationException("Idempotency key was already used for a different event")
-                    : existingBookingRecord.BookingId;
+            if (existingBookingRecord.EventId != booking.EventId) {
+                BookingServiceMetrics.RecordBookingRejections("book", "idempotency_key_already_used");
+                throw new InvalidOperationException("Idempotency key was already used for a different event");
+            }
+
+            return existingBookingRecord.BookingId;
+        } catch (Exception e) {
+            await transaction.RollbackAsync(cancellationToken);
+            BookingServiceMetrics.RecordBookingWriteFailures("book", stopwatch.Elapsed);
+
+            _logger.LogError(
+                    e,
+                    "Booking failed for UserId={UserId} BookingId={BookingId}",
+                    userId,
+                    booking.Id);
+
+            throw;
+        } finally {
+            stopwatch.Stop();
         }
     }
 
@@ -142,10 +167,12 @@ public class BookingRepository : IBookingRepository {
                 .SingleOrDefaultAsync(cancellationToken);
 
         if (booking is null) {
+            BookingServiceMetrics.RecordBookingRejections("cancel", "booking_not_found");
             throw new KeyNotFoundException("Booking not found");
         }
 
         if (booking.Status == BookingStatus.Cancelled) {
+            BookingServiceMetrics.RecordBookingRejections("cancel", "booking_already_cancelled");
             throw new InvalidOperationException("Booking is already cancelled");
         }
 
@@ -154,6 +181,7 @@ public class BookingRepository : IBookingRepository {
                 .SingleOrDefaultAsync(cancellationToken);
 
         if (ticketInventory is null) {
+            BookingServiceMetrics.RecordBookingRejections("cancel", "event_inventory_not_found");
             throw new KeyNotFoundException("Event inventory not found");
         }
 
@@ -180,8 +208,27 @@ public class BookingRepository : IBookingRepository {
                 RetryCount = 0
         });
 
-        await _bookingServiceDbContext.SaveChangesAsync(cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
+        Stopwatch stopwatch = Stopwatch.StartNew();
+
+        try {
+            await _bookingServiceDbContext.SaveChangesAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+
+            BookingServiceMetrics.RecordBookingChange("cancel", stopwatch.Elapsed);
+        } catch (Exception e) {
+            await transaction.RollbackAsync(cancellationToken);
+            BookingServiceMetrics.RecordBookingWriteFailures("cancel", stopwatch.Elapsed);
+
+            _logger.LogError(
+                    e,
+                    "Cancel booking failed for UserId={UserId} BookingId={BookingId}",
+                    userId,
+                    bookingId);
+
+            throw;
+        } finally {
+            stopwatch.Stop();
+        }
     }
 
     static bool IsUniqueViolation(DbUpdateException e) {
