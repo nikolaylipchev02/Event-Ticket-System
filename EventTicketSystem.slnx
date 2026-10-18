@@ -1,4 +1,6 @@
 <Solution>
+    <Folder Name="/tests/">
+    </Folder>
     <Project Path="BookingService/BookingService.csproj" />
     <Project Path="EventService/EventService.csproj" />
     <Project Path="Frontend/Frontend.csproj" />
